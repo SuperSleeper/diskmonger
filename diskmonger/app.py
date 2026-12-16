@@ -658,11 +658,31 @@ class App(Gtk.Application):
                          | Gio.ApplicationFlags.NON_UNIQUE)
 
     def do_command_line(self, cmdline):
-        args = cmdline.get_arguments()[1:]
-        path = args[0] if args else None
-        win = MainWindow(self, path)
+        win = MainWindow(self, start_path_from_args(cmdline.get_arguments()[1:]))
         win.present()
         return 0
+
+
+def start_path_from_args(args):
+    """diskmonger [FOLDER]            scan FOLDER
+    diskmonger --parent ITEM...      scan the folder containing ITEM (for file
+                                     manager actions on a selected item, so
+                                     "analyze the folder I'm in" works)"""
+    parent = False
+    paths = []
+    for a in args:
+        if a == "--parent":
+            parent = True
+        elif a.startswith("file://"):
+            paths.append(Gio.File.new_for_uri(a).get_path())
+        else:
+            paths.append(a)
+    if not paths:
+        return None
+    path = os.path.abspath(os.path.expanduser(paths[0]))
+    if parent or not os.path.isdir(path):
+        path = os.path.dirname(path.rstrip("/")) or "/"
+    return path
 
 
 def main():
