@@ -1,0 +1,13 @@
+[project]
+name = "diskmonger"
+version = "0.1.0"
+description = "Treemap disk space visualizer for Linux (GTK 4), inspired by SpaceMonger"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+# PyGObject + GTK 4 come from the distro: apt install python3-gi gir1.2-gtk-4.0
+
+[project.scripts]
+diskmonger = "diskmonger.app:main"
+
+[tool.setuptools]
+packages = ["diskmonger"]

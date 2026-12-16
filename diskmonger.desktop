@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DiskMonger
+GenericName=Disk Usage Map
+Comment=Treemap view of what is using your disk space
+Exec=diskmonger %f
+Icon=drive-harddisk
+Terminal=false
+Categories=System;Utility;Filesystem;GTK;
+Keywords=disk;space;usage;treemap;spacemonger;
+MimeType=inode/directory;
