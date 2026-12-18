@@ -25,7 +25,7 @@ import time
 import zlib
 from array import array
 
-from .scanner import Node, finalize, gc_paused
+from .scanner import Node, entered_mounts, finalize, gc_paused, mount_point
 
 MAGIC = b"DMIDX1\n"
 DIR = 0x80
@@ -50,6 +50,25 @@ class IndexInfo:
 
     def __repr__(self):
         return f"IndexInfo({self.root!r}, saved={self.saved})"
+
+
+def _same_fs(a, b):
+    """Whether two paths are on the same filesystem (True if unknown)."""
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return True
+
+
+def _covers(root, path):
+    """Whether a one-filesystem scan of root includes path (inside root):
+    same filesystem, or a disk the scan enters (see entered_mounts)."""
+    if _same_fs(path, root):
+        return True
+    try:
+        return mount_point(path) in entered_mounts(root)
+    except OSError:
+        return False
 
 
 def _is_within(path, root):
@@ -89,6 +108,10 @@ class IndexStore:
         for info in self.list():
             if not info.compatible(one_fs, apparent) or not _is_within(path, info.root):
                 continue
+            # A one-filesystem index stops at mount points: it has nothing for
+            # a folder on another drive mounted inside it.
+            if one_fs and info.root != path and not _covers(info.root, path):
+                continue
             if best is None or len(info.root) > len(best.root):
                 best = info
         return best
@@ -97,7 +120,8 @@ class IndexStore:
         """Indexes whose root lies strictly inside path."""
         return [i for i in self.list()
                 if i.compatible(one_fs, apparent) and i.root != path
-                and _is_within(i.root, path)]
+                and _is_within(i.root, path)
+                and not (one_fs and not _covers(path, i.root))]
 
     def delete(self, info):
         try:
@@ -129,8 +153,12 @@ class IndexStore:
         while stack:
             n, name = stack.pop()
             names.append(fsencode(name))
-            if n.is_dir:
-                kinds.append(DIR | (n.flags & 0x7F))
+            if n.flags & Node.ARCHIVE:
+                # An archive opened in the UI is still just a file on disk.
+                kinds.append(n.flags & 0x07)
+                nums.append(n.size)
+            elif n.is_dir:
+                kinds.append(DIR | (n.flags & 0x07))
                 nums.append(n.mtime)
                 kids = [(c, c.name) for c in list(n.children)]
                 if n is g_parent:
@@ -138,7 +166,7 @@ class IndexStore:
                 counts.append(len(kids))
                 stack.extend(reversed(kids))
             else:
-                kinds.append(n.flags & 0x7F)
+                kinds.append(n.flags & 0x07)
                 nums.append(n.size)
 
         header = {"root": tree.name, "one_fs": one_fs, "apparent": apparent,

@@ -145,3 +145,35 @@ class IndexTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MountPointTests(unittest.TestCase):
+    """Regression: a drive mounted inside an earlier one-filesystem scan
+    (e.g. of /) showed as empty, since the index only holds its mount point."""
+
+    def test_unentered_mount_point_is_not_reused(self):
+        from diskmonger.scanner import Node
+        with tempfile.TemporaryDirectory() as d:
+            write(os.path.join(d, "games", "big"), 5000)
+            st = os.stat(d)
+            old = Node(d, None, True)
+            old.mtime = st.st_mtime_ns          # same mtime, no children
+            old.flags |= Node.MOUNT
+            root = Scanner(d, apparent_size=True).scan(cached=old)
+            self.assertEqual(root.size, 5000)
+
+    def test_index_of_other_filesystem_not_used(self):
+        import diskmonger.index as index
+        with tempfile.TemporaryDirectory() as d:
+            write(os.path.join(d, "drive", "f"), 10)
+            store = IndexStore(os.path.join(d, "idx"))
+            store.save(Scanner(d, apparent_size=True).scan(), True, True)
+            sub = os.path.join(d, "drive")
+            self.assertIsNotNone(store.find(sub, True, True))
+            orig = index._covers
+            index._covers = lambda a, b: False   # pretend "drive" is an unentered mount
+            try:
+                self.assertIsNone(store.find(sub, True, True))
+                self.assertEqual(store.inside(os.path.dirname(d), True, True), [])
+            finally:
+                index._covers = orig

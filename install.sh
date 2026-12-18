@@ -26,13 +26,13 @@ if command -v cosmic-files >/dev/null 2>&1; then
         cat > "$cosmic/context_actions" <<RON
 [
     (
-        name: "Analyze Disk Space with DiskMonger",
+        name: "DiskMonger: Analyze Selected Folder",
         confirm: false,
         selection: Folders,
         steps: ["$HOME/.local/bin/diskmonger %f"],
     ),
     (
-        name: "Analyze This Folder with DiskMonger",
+        name: "DiskMonger: Analyze Current Folder (the one you are in)",
         confirm: false,
         selection: Any,
         steps: ["$HOME/.local/bin/diskmonger --parent %F"],

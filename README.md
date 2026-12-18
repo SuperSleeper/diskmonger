@@ -30,6 +30,39 @@ Requires Python 3.10+, PyGObject and GTK 4.10+ (`apt install python3-gi gir1.2-g
 | Rescan | F5 (quick delta, keeps your zoom position) |
 | Full rescan | Shift+F5 (ignores the saved index) |
 | More / less detail | Ctrl+= / Ctrl+- |
+| Filter by name | Ctrl+F, type (Esc clears) |
+| Look inside an archive / disk image | double-click it, or right-click → Look Inside |
+| Delete from an archive | select an entry inside it, Delete (asks first) |
+
+## Filtering by name
+
+Typing in the search box replaces the map with every file or folder whose
+name matches, side by side, sized against their combined total (shown in the
+title strip and status bar). Only the topmost match is taken: a match's own
+contents aren't listed again, so "Metro Exodus" finds the game folder, its
+shader cache and its compatdata folder once each. Case, spaces and punctuation
+are ignored (`metro exodus` matches `Metro_Exodus` and `MetroExodus`); use `*`
+and `?` for a wildcard pattern such as `*.iso`. Zoom into any result and zoom
+out again to return to the results.
+
+## Archives and virtual disks
+
+zip, 7z, rar, tar (also .tar.gz/.bz2/.xz), iso, wim, cab, jar/apk and virtual
+disks (vhdx, vhd, vmdk, qcow2, vdi, raw .img) open in place: the file keeps
+its size in the map and its contents fill its box in proportion to the space
+they take inside it. Listing uses 7-Zip (`sudo apt install 7zip`), which
+reads through a disk's partition table into ext2/3/4, NTFS or FAT when the
+disk holds one filesystem; a disk with several partitions shows them as boxes.
+
+Deleting inside an archive is permanent (there is no trash in there):
+
+- zip, 7z, tar, wim: done with 7-Zip; the archive shrinks.
+- .tar.gz/.bz2/.xz: the archive is rewritten without the entry.
+- Disk images: done with libguestfs (`guestfish`, from libguestfs-tools),
+  which asks for your password since it must read the host kernel. Shut down
+  any VM or WSL using the disk first. The image file does not shrink: the
+  space is freed inside the disk (compact it afterwards, e.g. `virt-sparsify`).
+- rar and iso are read-only.
 
 Menu options: show free space (when scanning a mount point), stay on one
 filesystem (like `du -x`, on by default), and apparent size vs. real disk

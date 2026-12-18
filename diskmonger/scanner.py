@@ -5,6 +5,8 @@ import gc
 import os
 import stat
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 
 
 class Node:
@@ -15,6 +17,10 @@ class Node:
     ERROR = 1        # directory could not be read (permission etc.)
     MOUNT = 2        # another filesystem mounted here, not descended
     FREE = 4         # virtual "free space" node
+    # In-memory only (never saved to an index):
+    ARCHIVE = 8      # archive/disk image file opened to show its contents
+    INNER = 16       # entry inside an opened archive
+    SEARCH = 32      # virtual root holding search results
 
     def __init__(self, name, parent, is_dir, size=0):
         self.name = name
@@ -117,6 +123,29 @@ def finalize(dirs_in_discovery_order):
 # touch their folder's mtime, and they are what matters for disk space.
 RECHECK_MIN = 1 << 20
 
+# On network filesystems each folder listing waits on a server round trip
+# (about 1.5 s per folder on an rclone Google Drive mount), so this many are
+# read at once. Local disks are read one at a time: there it would not help.
+REMOTE_WORKERS = 16
+
+
+def _read_dir(path):
+    """List a directory with each entry's lstat: ([(name, path, st)], errors),
+    or (None, 1) if it cannot be read. Runs in pool threads."""
+    try:
+        it = os.scandir(path)
+    except OSError:
+        return None, 1
+    out = []
+    errors = 0
+    with it:
+        for entry in it:
+            try:
+                out.append((entry.name, entry.path, entry.stat(follow_symlinks=False)))
+            except OSError:
+                errors += 1
+    return out, errors
+
 
 class Scanner:
     """Walks a directory tree. Run `scan()` in a worker thread; the counters
@@ -127,10 +156,16 @@ class Scanner:
     entries added, removed or renamed, so its files are reused from the index
     without being stat'ed; only its subdirectories are checked. `seeds` maps
     absolute paths to cached trees for subfolders (from smaller indexes).
+
+    Network filesystems (rclone, sshfs, NFS, SMB, ...) are handled
+    differently: folders are listed in parallel, and every folder is listed
+    again on a delta scan, since their folder timestamps can't be trusted
+    (Google Drive does not update a folder's time when files are added).
     """
 
-    def __init__(self, root_path, one_filesystem=True, apparent_size=False):
+    def __init__(self, root_path, one_filesystem=True, apparent_size=False, remote=None):
         self.root_path = os.path.abspath(root_path)
+        self.remote = is_remote(self.root_path) if remote is None else remote
         self.one_filesystem = one_filesystem
         self.apparent_size = apparent_size
         self.files = 0
@@ -142,6 +177,8 @@ class Scanner:
         self.rechecked_files = 0  # large files re-stat'ed in unchanged dirs
         self.phase = "Scanning"
         self.current = self.root_path
+        self.current_since = time.monotonic()   # when work on `current` began
+        self.reading = 0          # folder listings in progress (remote mode)
         self.cancelled = False
         self.started = time.monotonic()
 
@@ -149,10 +186,17 @@ class Scanner:
         self.cancelled = True
 
     def scan(self, cached=None, seeds=None):
-        with gc_paused():
-            return self._scan(cached, seeds)
+        if not self.remote:
+            with gc_paused():
+                return self._scan(cached, seeds, None)
+        pool = ThreadPoolExecutor(REMOTE_WORKERS, thread_name_prefix="diskmonger-list")
+        try:
+            with gc_paused():
+                return self._scan(cached, seeds, pool)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
-    def _scan(self, cached, seeds):
+    def _scan(self, cached, seeds, pool):
         apparent = self.apparent_size
         one_fs = self.one_filesystem
         seeds = seeds or {}
@@ -165,17 +209,36 @@ class Scanner:
             cached = seeds.get(self.root_path)
         stack = [(root, self.root_path, cached)]
         seen_inodes = set()
+        # Disks mounted below the folder picked are scanned too (see
+        # entered_mounts); only other mount points stop a one-filesystem scan.
+        enter = entered_mounts(self.root_path) if one_fs else set()
+        devs = {root_dev}   # filesystems being scanned: the root's + entered disks
         S_ISDIR = stat.S_ISDIR
         join = os.path.join
+        trust_mtime = not self.remote
+        # Remote mode: a folder's listing is requested as soon as the folder
+        # is found, so up to REMOTE_WORKERS listings are in flight while the
+        # tree is built from the ones that came back.
+        pending = {}
 
+        def want(p):
+            if pool is not None:
+                pending[p] = pool.submit(_read_dir, p)
+
+        want(self.root_path)
         while stack:
             if self.cancelled:
                 return None
             node, path, old = stack.pop()
-            self.current = path
+            if path != self.current:
+                self.current = path
+                self.current_since = time.monotonic()
 
-            if (old is not None and old.is_dir and old.mtime == node.mtime
-                    and not old.flags & Node.ERROR):
+            # A folder that could not be read, or a mount point that was not
+            # entered, was never listed: its (empty) children prove nothing.
+            if (trust_mtime and old is not None and old.is_dir
+                    and old.mtime == node.mtime
+                    and not old.flags & (Node.ERROR | Node.MOUNT)):
                 # Unchanged directory: reuse files, verify subdirectories.
                 self.reused_dirs += 1
                 children = node.children
@@ -206,9 +269,11 @@ class Scanner:
                     child.mtime = st.st_mtime_ns
                     children.append(child)
                     self.dirs += 1
-                    if one_fs and st.st_dev != root_dev:
-                        child.flags |= Node.MOUNT
-                        continue
+                    if one_fs and st.st_dev not in devs:
+                        if cpath not in enter:
+                            child.flags |= Node.MOUNT
+                            continue
+                        devs.add(st.st_dev)
                     order.append(child)
                     stack.append((child, cpath, c))
                 continue
@@ -217,50 +282,110 @@ class Scanner:
             old_dirs = {}
             if old is not None and old.is_dir:
                 old_dirs = {c.name: c for c in old.children if c.is_dir}
-            try:
-                it = os.scandir(path)
-            except OSError:
+            fut = pending.pop(path, None)
+            if fut is not None:
+                self.reading = len(pending) + 1
+                while True:
+                    if self.cancelled:
+                        return None
+                    try:
+                        listing, errs = fut.result(timeout=0.25)
+                        break
+                    except FutureTimeout:
+                        continue
+            else:
+                listing, errs = _read_dir(path)
+            self.errors += errs
+            if listing is None:
                 node.flags |= Node.ERROR
-                self.errors += 1
                 continue
             children = node.children
-            with it:
-                for entry in it:
-                    try:
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        self.errors += 1
-                        continue
-                    if S_ISDIR(st.st_mode):
-                        child = Node(entry.name, node, True)
-                        child.mtime = st.st_mtime_ns
-                        children.append(child)
-                        self.dirs += 1
-                        if one_fs and st.st_dev != root_dev:
+            for name, epath, st in listing:
+                if S_ISDIR(st.st_mode):
+                    child = Node(name, node, True)
+                    child.mtime = st.st_mtime_ns
+                    children.append(child)
+                    self.dirs += 1
+                    if one_fs and st.st_dev not in devs:
+                        if epath not in enter:
                             child.flags |= Node.MOUNT
                             continue
-                        order.append(child)
-                        prev = old_dirs.get(entry.name)
-                        if prev is None and seeds:
-                            prev = seeds.get(entry.path)
-                        stack.append((child, entry.path, prev))
-                    else:
-                        size = st.st_size if apparent else st.st_blocks * 512
-                        if st.st_nlink > 1 and not stat.S_ISLNK(st.st_mode):
-                            key = (st.st_dev, st.st_ino)
-                            if key in seen_inodes:
-                                size = 0
-                            else:
-                                seen_inodes.add(key)
-                        children.append(Node(entry.name, node, False, size))
-                        self.files += 1
-                        self.bytes += size
+                        devs.add(st.st_dev)
+                    order.append(child)
+                    prev = old_dirs.get(name)
+                    if prev is None and seeds:
+                        prev = seeds.get(epath)
+                    stack.append((child, epath, prev))
+                    want(epath)
+                else:
+                    size = st.st_size if apparent else st.st_blocks * 512
+                    if st.st_nlink > 1 and not stat.S_ISLNK(st.st_mode):
+                        key = (st.st_dev, st.st_ino)
+                        if key in seen_inodes:
+                            size = 0
+                        else:
+                            seen_inodes.add(key)
+                    children.append(Node(name, node, False, size))
+                    self.files += 1
+                    self.bytes += size
 
         # Children are always discovered after their parent, so walking the
         # discovery order backwards totals every subtree bottom-up.
+        self.reading = 0
         self.phase = "Finishing"
         finalize(order)
         return root
+
+
+def _squash(s):
+    """Lowercase and drop separators, so "metro exodus" matches
+    "Metro_Exodus" and "MetroExodus" alike."""
+    return "".join(ch for ch in s.lower() if ch.isalnum() or ch in "*?[]")
+
+
+def search(root, query, cancelled=lambda: False):
+    """Topmost nodes under root whose name matches query: a match's own
+    contents are not searched, so results never overlap and their sizes add
+    up. Plain text matches anywhere in the name, ignoring case, spaces and
+    punctuation; text with * or ? is a glob over the whole name."""
+    import fnmatch
+    q = query.strip()
+    if not q:
+        return []
+    if any(ch in q for ch in "*?["):
+        pat = q.lower()
+        match = lambda name: fnmatch.fnmatchcase(name.lower(), pat)  # noqa: E731
+    else:
+        sq = _squash(q)
+        if not sq:
+            return []
+        match = lambda name: sq in _squash(name)  # noqa: E731
+    out = []
+    stack = [root]
+    while stack:
+        if cancelled():
+            return None
+        n = stack.pop()
+        for c in list(n.children):
+            if c.flags & Node.FREE:
+                continue
+            if match(c.name):
+                out.append(c)
+            elif c.is_dir and c.children:
+                stack.append(c)
+    out.sort(key=_size_key, reverse=True)
+    return out
+
+
+def search_root(query, matches):
+    """A virtual folder showing matches side by side. The matches keep their
+    real parents, so paths and actions on them still work."""
+    v = Node(f"Search: {query.strip()}", None, True)
+    v.flags |= Node.SEARCH
+    v.children = list(matches)
+    v.size = sum(c.size for c in matches)
+    v.count = sum(c.count for c in matches)
+    return v
 
 
 def mount_point(path):
@@ -287,6 +412,72 @@ REAL_FS = {
 }
 
 
+NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3"}
+
+
+def _unescape_mount(field):
+    """/proc/self/mounts writes space, tab, newline and backslash as octal."""
+    for esc, ch in (("\\040", " "), ("\\011", "\t"), ("\\012", "\n"),
+                    ("\\134", "\\")):
+        field = field.replace(esc, ch)
+    return field
+
+
+def _mount_entry(path):
+    """(mount point, fstype) of the mount holding path (longest match)."""
+    path = os.path.realpath(path)
+    best = ("/", "")
+    try:
+        with open("/proc/self/mounts") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mnt = _unescape_mount(parts[1])
+                prefix = mnt.rstrip("/") + "/"
+                if (path == mnt or path.startswith(prefix)) and len(mnt) >= len(best[0]):
+                    best = (mnt, parts[2])
+    except OSError:
+        pass
+    return best
+
+
+def is_remote(path):
+    """Whether path is on a network or user-space filesystem (rclone, sshfs,
+    gvfs, NFS, SMB, ...), where every folder listing is slow. ntfs-3g shows
+    as "fuseblk", a local disk, so it doesn't count."""
+    fstype = _mount_entry(path)[1]
+    return fstype in NETWORK_FS or fstype.startswith(("fuse.", "davfs", "9p"))
+
+
+def local_disk_mounts():
+    """Mount points of local disk filesystems (no network or system mounts)."""
+    out = set()
+    try:
+        with open("/proc/self/mounts") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and parts[2] in REAL_FS - NETWORK_FS:
+                    out.add(_unescape_mount(parts[1]))
+    except OSError:
+        pass
+    return out
+
+
+def entered_mounts(root, mounts=None):
+    """Disks a one-filesystem scan of root goes into: the local disks mounted
+    below it. Picking a folder means "show me what's in here", drives included
+    (e.g. /media/<user>, which holds nothing but drives). A scan of / is the
+    exception, so it stays on the system disk instead of crawling them all."""
+    root = os.path.abspath(root)
+    if root == "/":
+        return set()
+    if mounts is None:
+        mounts = local_disk_mounts()
+    prefix = root.rstrip("/") + "/"
+    return {m for m in mounts if m.startswith(prefix)}
+
+
 def list_drives():
     """Mounted real filesystems as [(mountpoint, device, fstype, total, free)]."""
     drives = []
@@ -300,7 +491,7 @@ def list_drives():
         parts = line.split()
         if len(parts) < 3:
             continue
-        dev, mnt, fstype = parts[0], parts[1].replace("\\040", " "), parts[2]
+        dev, mnt, fstype = parts[0], _unescape_mount(parts[1]), parts[2]
         if fstype not in REAL_FS or dev in seen:
             continue
         if mnt.startswith(("/snap/", "/boot/efi", "/var/snap")):

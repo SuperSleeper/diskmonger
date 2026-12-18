@@ -66,6 +66,7 @@ class TreemapView(Gtk.Widget):
         self.hovered = None
         self.free_bytes = 0       # shown at the scan root when > 0
         self.free_label = "Free space"
+        self.search = None        # virtual Node.SEARCH root while filtering
         self.params = LayoutParams()
         self._layout = None
         self._layout_key = None
@@ -88,6 +89,7 @@ class TreemapView(Gtk.Widget):
 
     def set_root(self, root):
         self.root = root
+        self.search = None
         self.zoom = root
         self.selected = None
         self.hovered = None
@@ -102,11 +104,40 @@ class TreemapView(Gtk.Widget):
         self.invalidate()
         self.emit("zoom-changed", node)
 
+    def parent_of(self, node):
+        """Parent as seen in the view: search results sit in the search root."""
+        s = self.search
+        if s is not None and node is not s and any(c is node for c in s.children):
+            return s
+        return node.parent
+
+    def can_zoom_out(self):
+        return self.zoom is not None and self.zoom is not self.top()
+
+    def top(self):
+        return self.search if self.search is not None else self.root
+
     def zoom_out(self):
-        if self.zoom is not None and self.zoom.parent is not None:
+        if self.can_zoom_out():
             prev = self.zoom
-            self.zoom_to(self.zoom.parent)
+            parent = self.parent_of(prev)
+            if parent is None:
+                return
+            self.zoom_to(parent)
             self.select(prev)
+
+    def zoom_home(self):
+        self.zoom_to(self.top())
+
+    def set_search(self, search_root):
+        """Show search_root (or, with None, go back to the scanned tree)."""
+        prev = self.search
+        self.search = search_root
+        if search_root is not None:
+            self.zoom_to(search_root)
+        elif prev is not None:
+            # Stay in a folder opened from the results; leave the results view.
+            self.zoom_to(self.root if self.zoom is prev else self.zoom)
 
     def select(self, node):
         if node is not self.selected:
@@ -153,7 +184,7 @@ class TreemapView(Gtk.Widget):
         chain = [node]
         n = node
         while n is not top.node and n is not None:
-            n = n.parent
+            n = self.parent_of(n) if top.node is self.search else n.parent
             chain.append(n)
         if n is None:
             return None
@@ -242,7 +273,12 @@ class TreemapView(Gtk.Widget):
         lh = self._line_h
         if node.is_dir:
             if box.header:
-                self._text(snap, pl, f"{node.name}  {human_size(node.size)}", x + 3, y + 1,
+                label = f"{node.name}  {human_size(node.size)}"
+                if node.flags & Node.ARCHIVE:
+                    label = f"[{node.name}]  {human_size(node.size)}"
+                elif node.flags & Node.SEARCH:
+                    label = f"{node.name}  —  {len(node.children)} matches, {human_size(node.size)}"
+                self._text(snap, pl, label, x + 3, y + 1,
                            w - 6, box.header, bold=True)
             elif w > 30 and h > lh + 2 and not box.children:
                 self._text(snap, pl, node.name, x, y, w, h, center=True, bold=True)
@@ -334,6 +370,11 @@ class TreemapView(Gtk.Widget):
                 lines.append("(could not be read)")
             if node.flags & Node.MOUNT:
                 lines.append("(other filesystem — not scanned)")
+            if node.flags & Node.ARCHIVE:
+                lines.append("(archive opened — contents shown in proportion to "
+                             "their size inside it)")
+            elif node.flags & Node.INNER:
+                lines.append("(inside an archive)")
             tooltip.set_text("\n".join(lines))
         rect = Gdk.Rectangle()
         rect.x, rect.y, rect.width, rect.height = box.x, box.y, box.w, box.h
